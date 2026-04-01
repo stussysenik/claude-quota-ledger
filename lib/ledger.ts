@@ -1,5 +1,12 @@
 export type ExperimentPhase = "control" | "treatment";
 export type ProbeKind = "warmup" | "observe" | "manual";
+export type UsageSnapshotRole =
+  | "pre_warmup"
+  | "post_warmup"
+  | "pre_target"
+  | "post_target"
+  | "manual";
+export type ScheduledTaskKind = ProbeKind | "usage";
 
 export type ExperimentDay = {
   date: string;
@@ -16,10 +23,23 @@ export type CleanProfileConfig = {
   };
 };
 
+export type DynamicScheduleConfig = {
+  targetResetTime: string;
+  sessionWindowHours: number;
+  observeOffsetsMinutes: number[];
+  usageOffsetsMinutes: {
+    preWarmup: number;
+    postWarmup: number;
+    preTarget: number;
+    postTarget: number;
+  };
+};
+
 export type ScheduleConfig = {
   warmupTimes: string[];
   observeTimes: string[];
   toleranceMinutes: number;
+  dynamic: DynamicScheduleConfig;
 };
 
 export type LedgerConfig = {
@@ -42,9 +62,10 @@ export type LocalParts = {
 export type ScheduledSlot = {
   date: string;
   time: string;
-  kind: ProbeKind;
+  kind: ScheduledTaskKind;
   phase: ExperimentPhase;
   label: string;
+  usageRole?: UsageSnapshotRole | null;
 };
 
 export type StreamEventSummary = {
@@ -73,6 +94,7 @@ export type BuildConfigOptions = {
   startDate?: string;
   controlDays?: number;
   treatmentDays?: number;
+  targetResetTime?: string;
 };
 
 function addDays(date: Date, days: number): Date {
@@ -85,9 +107,16 @@ function pad2(value: number): string {
   return value.toString().padStart(2, "0");
 }
 
-function timeToMinutes(time: string): number {
+export function timeToMinutes(time: string): number {
   const [hour, minute] = time.split(":").map(Number);
   return (hour ?? 0) * 60 + (minute ?? 0);
+}
+
+export function minutesToTime(totalMinutes: number): string {
+  const normalized = ((totalMinutes % 1440) + 1440) % 1440;
+  const hour = Math.floor(normalized / 60);
+  const minute = normalized % 60;
+  return `${pad2(hour)}:${pad2(minute)}`;
 }
 
 export function getLocalParts(date: Date, timeZone: string): LocalParts {
@@ -132,6 +161,70 @@ export function shiftDateKey(
   return getLocalParts(shifted, timeZone).date;
 }
 
+export function shiftDateTime(
+  dateKey: string,
+  time: string,
+  offsetMinutes: number,
+  timeZone: string,
+): { date: string; time: string } {
+  const nextMinutes = timeToMinutes(time) + offsetMinutes;
+  const dayDelta = Math.floor(nextMinutes / 1440);
+  const adjustedDate = shiftDateKey(dateKey, dayDelta, timeZone);
+  return {
+    date: adjustedDate,
+    time: minutesToTime(nextMinutes),
+  };
+}
+
+export function sortSlots(slots: ScheduledSlot[]): ScheduledSlot[] {
+  return slots.sort((left, right) =>
+    `${left.date}T${left.time}`.localeCompare(`${right.date}T${right.time}`),
+  );
+}
+
+function defaultDynamicSchedule(targetResetTime = "11:00"): DynamicScheduleConfig {
+  return {
+    targetResetTime,
+    sessionWindowHours: 5,
+    observeOffsetsMinutes: [-160, -10, 10, 130],
+    usageOffsetsMinutes: {
+      preWarmup: -2,
+      postWarmup: 2,
+      preTarget: -2,
+      postTarget: 2,
+    },
+  };
+}
+
+export function syncScheduleWithDynamic(config: LedgerConfig): LedgerConfig {
+  const dynamic = {
+    ...defaultDynamicSchedule(config.schedule?.dynamic?.targetResetTime),
+    ...(config.schedule?.dynamic ?? {}),
+    usageOffsetsMinutes: {
+      ...defaultDynamicSchedule(config.schedule?.dynamic?.targetResetTime)
+        .usageOffsetsMinutes,
+      ...(config.schedule?.dynamic?.usageOffsetsMinutes ?? {}),
+    },
+  };
+
+  const warmupTime = minutesToTime(
+    timeToMinutes(dynamic.targetResetTime) - dynamic.sessionWindowHours * 60,
+  );
+  const observeTimes = dynamic.observeOffsetsMinutes.map((offset) =>
+    minutesToTime(timeToMinutes(dynamic.targetResetTime) + offset),
+  );
+
+  return {
+    ...config,
+    schedule: {
+      toleranceMinutes: config.schedule?.toleranceMinutes ?? 5,
+      warmupTimes: [warmupTime],
+      observeTimes,
+      dynamic,
+    },
+  };
+}
+
 export function buildDefaultConfig(
   rootDir: string,
   now: Date = new Date(),
@@ -155,12 +248,12 @@ export function buildDefaultConfig(
       phase,
       notes:
         phase === "control"
-          ? "No automated warmup. Observation only."
-          : "Warmup plus observation probes.",
+          ? "No automated warmup. Observation plus /usage snapshots."
+          : "Dynamic warmup plus /usage snapshots and observation probes.",
     });
   }
 
-  return {
+  return syncScheduleWithDynamic({
     experimentName: `claude-window-${days[0]?.date ?? "unknown"}`,
     timezone: timeZone,
     dataDir: `${rootDir}/data`,
@@ -174,18 +267,23 @@ export function buildDefaultConfig(
       },
     },
     schedule: {
-      warmupTimes: ["06:00"],
-      observeTimes: ["08:20", "10:50", "11:10", "13:10"],
+      warmupTimes: [],
+      observeTimes: [],
       toleranceMinutes: 5,
+      dynamic: defaultDynamicSchedule(options.targetResetTime),
     },
     days,
-  };
+  });
 }
 
 export function getScheduledSlots(config: LedgerConfig): ScheduledSlot[] {
   const slots: ScheduledSlot[] = [];
+  const warmupTime = config.schedule.warmupTimes[0] ?? minutesToTime(360);
 
   for (const day of config.days) {
+    const targetTime = config.schedule.dynamic.targetResetTime;
+    const usageOffsets = config.schedule.dynamic.usageOffsetsMinutes;
+
     if (day.phase === "treatment") {
       for (const time of config.schedule.warmupTimes) {
         slots.push({
@@ -194,6 +292,21 @@ export function getScheduledSlots(config: LedgerConfig): ScheduledSlot[] {
           kind: "warmup",
           phase: day.phase,
           label: `${day.phase}:${day.date}:${time}:warmup`,
+        });
+      }
+
+      for (const [usageRole, offset] of [
+        ["pre_warmup", usageOffsets.preWarmup],
+        ["post_warmup", usageOffsets.postWarmup],
+      ] as const) {
+        const shifted = shiftDateTime(day.date, warmupTime, offset, config.timezone);
+        slots.push({
+          date: shifted.date,
+          time: shifted.time,
+          kind: "usage",
+          phase: day.phase,
+          label: `${day.phase}:${shifted.date}:${shifted.time}:usage:${usageRole}`,
+          usageRole,
         });
       }
     }
@@ -207,11 +320,24 @@ export function getScheduledSlots(config: LedgerConfig): ScheduledSlot[] {
         label: `${day.phase}:${day.date}:${time}:observe`,
       });
     }
+
+    for (const [usageRole, offset] of [
+      ["pre_target", usageOffsets.preTarget],
+      ["post_target", usageOffsets.postTarget],
+    ] as const) {
+      const shifted = shiftDateTime(day.date, targetTime, offset, config.timezone);
+      slots.push({
+        date: shifted.date,
+        time: shifted.time,
+        kind: "usage",
+        phase: day.phase,
+        label: `${day.phase}:${shifted.date}:${shifted.time}:usage:${usageRole}`,
+        usageRole,
+      });
+    }
   }
 
-  return slots.sort((left, right) =>
-    `${left.date}T${left.time}`.localeCompare(`${right.date}T${right.time}`),
-  );
+  return sortSlots(slots);
 }
 
 export function resolveScheduledSlot(

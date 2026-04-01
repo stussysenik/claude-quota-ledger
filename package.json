@@ -8,10 +8,12 @@
     "init": "bun ledger.ts init",
     "doctor": "bun ledger.ts doctor",
     "probe": "bun ledger.ts probe",
+    "usage": "bun ledger.ts snapshot-usage manual",
     "status": "bun ledger.ts status",
     "report": "bun ledger.ts report",
     "dashboard": "bun ledger.ts dashboard",
     "open-dashboard": "bun ledger.ts open-dashboard",
+    "retime": "bun ledger.ts retime",
     "extend": "bun ledger.ts extend",
     "install": "bun ledger.ts install-launchd",
     "uninstall": "bun ledger.ts uninstall-launchd"
